@@ -37,7 +37,6 @@ const ERRORS = {
   SELF: "自分自身を止めたり、営業担当に変えたりはできません。",
   INACTIVE: "止めているメンバーです。先に「戻す」を押してください。",
   BAD_SETTINGS: "設定の数字が正しくありません。",
-  BAD_PIN: "暗証番号は4桁の数字にしてください（1111・1234 のような番号は使えません）。",
   APP_NOT_CONFIGURED: "サーバー側の設定がまだです。",
 };
 // 自動発信を止める理由（待っても解決しないもの）
@@ -156,7 +155,6 @@ const STATUS_TEXT = {
 };
 
 let phoneEditing = false;
-let pinEditing = false;
 function render() {
   const chips = $("chips");
   chips.replaceChildren();
@@ -165,14 +163,8 @@ function render() {
   $("who").textContent = state.me.name + "（" + (state.me.role === "admin" ? "管理者" : "営業担当") + "）";
   $("adminTab").classList.toggle("hidden", state.me.role !== "admin");
   $("phoneCard").classList.toggle("hidden", state.me.hasPhone && !phoneEditing);
-  const needPin = !state.me.hasPin || state.me.pinLocked;
-  $("pinCard").classList.toggle("hidden", !needPin && !pinEditing);
-  if (state.me.pinLocked && !pinEditing) {
-    message("暗証番号を続けて間違えたため、待機室に入れなくなっています。新しい暗証番号を決めてください。", true, "pinMsg");
-  }
 
   if (state.testOnly) chips.append(chip("試験モード", "warn"));
-  if (needPin) chips.append(chip("暗証番号：未設定", "ng"));
   chips.append(state.agentPresent === true ? chip("待機室：いる", "ok")
     : state.agentPresent === false ? chip("待機室：いない", "ng") : chip("待機室：不明", "warn"));
   chips.append(state.withinHours ? chip("時間内（" + state.hours + "時）", "ok")
@@ -182,7 +174,7 @@ function render() {
 
   const room = $("room");
   room.classList.toggle("hidden",
-    !state.me.hasPhone || needPin || !state.roomNumber || state.agentPresent === true);
+    !state.me.hasPhone || !state.roomNumber || state.agentPresent === true);
   if (state.roomNumber) {
     if (IS_PC) {
       // PC は電話をかけられないので、スマホからかける番号を出す
@@ -294,22 +286,7 @@ for (const b of document.querySelectorAll("#results button")) {
   });
 }
 
-$("editPin").addEventListener("click", () => { pinEditing = true; render(); $("myPin").focus(); });
-$("savePin").addEventListener("click", async () => {
-  const pin = $("myPin").value.trim();
-  if (pin !== $("myPin2").value.trim()) {
-    message("2回入れた番号が違います。", true, "pinMsg");
-    return;
-  }
-  try {
-    await call("/pin", { pin });
-    pinEditing = false; $("myPin").value = ""; $("myPin2").value = "";
-    message("暗証番号を保存しました。", false, "pinMsg");
-    await refresh();
-  } catch (e) {
-    message(errText(e, "保存できませんでした。"), true, "pinMsg");
-  }
-});
+
 $("editPhone").addEventListener("click", () => { phoneEditing = true; render(); $("myPhone").focus(); });
 $("savePhone").addEventListener("click", async () => {
   try {
@@ -460,7 +437,48 @@ $("export").addEventListener("click", async () => {
 
 // ---- 名簿の取り込み ----
 let pending = [];
-function parseTable(text) {
+// 表（行×列の文字）を「会社名・担当者・電話番号・メモ」に直す。
+// 見出し行があればそれで列を決め、なければ行ごとに電話番号らしいマスを探して、その前を会社名・担当者とみなす。
+const PHONE_LIKE = /^[(（]?(\+81|0)?[\d()（）\-‐－―ー ]{8,}$/;
+const looksPhone = (v) => {
+  const t = String(v || "").normalize("NFKC").trim();
+  return PHONE_LIKE.test(t) && t.replace(/\D/g, "").length >= 9 && t.replace(/\D/g, "").length <= 13;
+};
+function fixPhone(v) {
+  const t = String(v || "").normalize("NFKC").trim();
+  // Excel で数字として入っていて、先頭の 0 が消えたもの（例：312345678）
+  return /^[1-9]\d{8,9}$/.test(t) ? "0" + t : t;
+}
+function rowsToContacts(rows) {
+  rows = rows.map((r) => r.map((v) => String(v ?? "").replace(/\s+/g, " ").trim()))
+    .filter((r) => r.some((v) => v));
+  if (!rows.length) return [];
+  // 見出し行は、上のほう（表題の行があっても）から探す
+  const hi = rows.slice(0, 10).findIndex((r) => r.some((h) => /電話|TEL|tel|番号/.test(h)) && !r.some(looksPhone));
+  if (hi >= 0) {
+    const head = rows[hi];
+    const find = (re) => head.findIndex((h) => re.test(h));
+    const idx = {
+      company: find(/会社|社名|企業|法人|名称|店名/),
+      person: find(/担当|氏名|名前/),
+      phone: find(/電話|TEL|tel|番号/),
+      memo: find(/メモ|備考/),
+    };
+    const get = (r, i) => (i >= 0 && r[i] !== undefined ? r[i] : "");
+    return rows.slice(hi + 1).map((r) => ({ company: get(r, idx.company), person: get(r, idx.person),
+      phone: fixPhone(get(r, idx.phone)), memo: get(r, idx.memo) }));
+  }
+  return rows.map((r) => {
+    let pi = r.findIndex(looksPhone);
+    if (pi < 0) pi = r.findIndex((v) => /^[1-9]\d{8,9}$/.test(v)); // 先頭の 0 が消えた番号
+    if (pi < 0) return { company: r[0] || "", person: r[1] || "", phone: "", memo: r.slice(2).join(" ") };
+    const before = r.slice(0, pi).filter((v) => v);
+    const after = r.slice(pi + 1).filter((v) => v);
+    return { company: before[0] || "", person: before[1] || "", phone: fixPhone(r[pi]),
+      memo: before.slice(2).concat(after).join(" ") };
+  });
+}
+function splitText(text) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n").filter((l) => l.trim());
   if (!lines.length) return [];
   const sep = lines[0].includes("\t") ? "\t" : ",";
@@ -476,34 +494,177 @@ function parseTable(text) {
     out.push(cur);
     return out;
   };
-  let rows = lines.map(split);
-  // 見出し行があれば列を探す
-  let idx = { company: 0, person: 1, phone: 2, memo: 3 };
-  const head = rows[0].map((h) => h.trim());
-  if (head.some((h) => /電話|TEL|tel|番号/.test(h))) {
-    const find = (re, d) => { const i = head.findIndex((h) => re.test(h)); return i < 0 ? d : i; };
-    idx = {
-      company: find(/会社|社名|企業|法人/, -1),
-      person: find(/担当|氏名|名前/, -1),
-      phone: find(/電話|TEL|tel|番号/, -1),
-      memo: find(/メモ|備考/, -1),
-    };
-    rows = rows.slice(1);
+  return lines.map(split);
+}
+const parseTable = (text) => rowsToContacts(splitText(text));
+// 読み取った表を、貼り付け欄に「タブ区切り」で見せる（中身を目で確かめられるように）
+const rowsToTsv = (rows) =>
+  rows.map((r) => r.map((v) => String(v ?? "").replace(/[\t\r\n]+/g, " ").trim()).join("\t"))
+    .filter((l) => l.replace(/\t/g, "").trim()).join("\n");
+
+// ---- Excel（.xlsx）：zip を開いて、いちばん左のシートを読む。外の部品は使わない ----
+function unzip(buf) {
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
-  const get = (r, i) => (i >= 0 && r[i] !== undefined ? String(r[i]).trim() : "");
-  return rows.map((r) => ({ company: get(r, idx.company), person: get(r, idx.person),
-    phone: get(r, idx.phone), memo: get(r, idx.memo) }));
+  if (eocd < 0) throw new Error("zip");
+  const count = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const files = new Map();
+  const dec = new TextDecoder();
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("zip");
+    const method = dv.getUint16(p + 10, true);
+    const size = dv.getUint32(p + 20, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    const local = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nameLen));
+    files.set(name, { method, size, local });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return async (name) => {
+    const f = files.get(name);
+    if (!f) return null;
+    const start = f.local + 30 + dv.getUint16(f.local + 26, true) + dv.getUint16(f.local + 28, true);
+    const data = u8.subarray(start, start + f.size);
+    if (f.method === 0) return dec.decode(data);
+    if (f.method !== 8) throw new Error("zip");
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return await new Response(stream).text();
+  };
+}
+async function readXlsx(buf) {
+  const read = unzip(buf);
+  const xml = (t) => new DOMParser().parseFromString(t, "application/xml");
+  const byTag = (node, tag) => Array.from(node.getElementsByTagNameNS("*", tag));
+  const book = xml(await read("xl/workbook.xml") || "");
+  const sheet = byTag(book, "sheet")[0];
+  if (!sheet) throw new Error("xlsx");
+  const rid = sheet.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+  const rels = xml(await read("xl/_rels/workbook.xml.rels") || "");
+  const rel = byTag(rels, "Relationship").find((r) => r.getAttribute("Id") === rid);
+  let target = rel ? rel.getAttribute("Target") : "worksheets/sheet1.xml";
+  target = target.startsWith("/") ? target.slice(1) : "xl/" + target;
+  const sst = await read("xl/sharedStrings.xml");
+  const strings = sst ? byTag(xml(sst), "si").map((si) => byTag(si, "t").map((t) => t.textContent).join("")) : [];
+  const ws = xml(await read(target) || "");
+  const rows = [];
+  for (const row of byTag(ws, "row")) {
+    const out = [];
+    let next = 0;
+    for (const c of byTag(row, "c")) {
+      const ref = c.getAttribute("r") || "";
+      const letters = ref.replace(/\d+/g, "");
+      let col = next;
+      if (letters) { col = 0; for (const ch of letters) col = col * 26 + ch.charCodeAt(0) - 64; col -= 1; }
+      next = col + 1;
+      const type = c.getAttribute("t");
+      const v = byTag(c, "v")[0];
+      let val = "";
+      if (type === "s") val = strings[Number(v && v.textContent)] ?? "";
+      else if (type === "inlineStr") val = byTag(c, "t").map((t) => t.textContent).join("");
+      else val = v ? v.textContent : "";
+      out[col] = val;
+    }
+    rows.push(Array.from(out, (x) => x ?? ""));
+  }
+  return rows;
+}
+
+// ---- PDF：pdf.js（アプリの中に入れた部品）で文字と位置を読み、同じ高さの文字を1行にまとめる ----
+let pdfjs = null;
+async function readPdf(buf) {
+  if (!pdfjs) {
+    pdfjs = await import("./vendor/pdfjs/pdf.min.mjs");
+    pdfjs.GlobalWorkerOptions.workerSrc = new URL("vendor/pdfjs/pdf.worker.min.mjs", location.href).href;
+  }
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(buf), cMapUrl: new URL("vendor/pdfjs/cmaps/", location.href).href, cMapPacked: true,
+    isEvalSupported: false, disableFontFace: true, useSystemFonts: false, enableXfa: false,
+  });
+  const doc = await task.promise;
+  const rows = [];
+  let cols = null; // 見出しの各マスの左端。見つかったら、下の行はこの位置で列を合わせる（空きマスでずれないように）
+  try {
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const items = (await page.getTextContent()).items
+        .filter((it) => it.str && it.str.trim())
+        .map((it) => ({ s: it.str, x: it.transform[4], y: it.transform[5], w: it.width,
+          h: Math.abs(it.transform[3]) || it.height || 10 }));
+      items.sort((a, b) => b.y - a.y || a.x - b.x);
+      const lines = [];
+      for (const it of items) {
+        const line = lines.find((l) => Math.abs(l.y - it.y) <= Math.max(2, it.h * 0.4));
+        if (line) line.items.push(it); else lines.push({ y: it.y, items: [it] });
+      }
+      lines.sort((a, b) => b.y - a.y);
+      for (const l of lines) {
+        l.items.sort((a, b) => a.x - b.x);
+        const cells = [];
+        let end = -Infinity;
+        for (const it of l.items) {
+          // 字の高さより広く空いていたら別のマス
+          if (cells.length && it.x - end < it.h * 0.9) cells[cells.length - 1].s += it.s;
+          else cells.push({ s: it.s, x: it.x, h: it.h });
+          end = it.x + it.w;
+        }
+        const texts = cells.map((c) => c.s);
+        if (!cols && texts.some((t) => /電話|TEL|tel|番号/.test(t)) && !texts.some(looksPhone)) {
+          cols = cells.map((c) => c.x);
+          rows.push(texts);
+        } else if (cols) {
+          const out = cols.map(() => "");
+          for (const c of cells) {
+            let k = 0;
+            for (let i = 0; i < cols.length; i++) if (cols[i] <= c.x + c.h) k = i;
+            out[k] = out[k] ? out[k] + " " + c.s : c.s;
+          }
+          rows.push(out);
+        } else {
+          rows.push(texts);
+        }
+      }
+      page.cleanup();
+    }
+  } finally {
+    await task.destroy();
+  }
+  return rows;
 }
 
 $("file").addEventListener("change", async () => {
   const f = $("file").files[0];
   if (!f) return;
-  const buf = await f.arrayBuffer();
-  let text = new TextDecoder("utf-8").decode(buf);
-  if (text.includes("�")) {
-    try { text = new TextDecoder("shift_jis").decode(buf); } catch { /* */ }
+  const name = f.name.toLowerCase();
+  message("読み取っています…", false, "importMsg");
+  try {
+    const buf = await f.arrayBuffer();
+    if (name.endsWith(".xlsx") || name.endsWith(".xlsm")) {
+      $("paste").value = rowsToTsv(await readXlsx(buf));
+    } else if (name.endsWith(".pdf")) {
+      $("paste").value = rowsToTsv(await readPdf(buf));
+    } else if (name.endsWith(".xls")) {
+      message("古い Excel（.xls）は読めません。Excel で「.xlsx」か CSV で保存し直してください。", true, "importMsg");
+      return;
+    } else {
+      let text = new TextDecoder("utf-8").decode(buf);
+      if (text.includes("�")) {
+        try { text = new TextDecoder("shift_jis").decode(buf); } catch { /* */ }
+      }
+      $("paste").value = text;
+    }
+  } catch {
+    message("ファイルを読めませんでした。CSV で保存し直すか、表をコピーして貼り付けてください。", true, "importMsg");
+    return;
+  } finally {
+    $("file").value = "";
   }
-  $("paste").value = text;
   $("preview").click();
 });
 

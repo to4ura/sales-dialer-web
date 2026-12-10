@@ -1,0 +1,1 @@
+pdfjs-dist 6.4.299 (legacy build), registry.npmjs.org, sha512 integrity checked 2026-12-10. Apache-2.0 (LICENSE).
