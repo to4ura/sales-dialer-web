@@ -1,0 +1,541 @@
+// 自動発信の操作アプリ。API は sales-dialer-20261203 の /api/…。
+// ログインは招待コードで行い、端末ごとのログイン（x-session）をこの端末にだけ保存する。
+"use strict";
+const API = "https://vtgezvogsxcovaerercv.supabase.co/functions/v1/sales-dialer-20261203/api";
+const SESSION_NAME = "salesDialerSession";
+const $ = (id) => document.getElementById(id);
+
+const store = {
+  get() { try { return localStorage.getItem(SESSION_NAME) || ""; } catch { return ""; } },
+  set(v) { try { localStorage.setItem(SESSION_NAME, v); } catch { /* 保存できない端末 */ } },
+  clear() { try { localStorage.removeItem(SESSION_NAME); } catch { /* */ } },
+};
+let session = store.get();
+let auto = false;
+let state = null;
+let dialing = false;
+let lastDialAt = 0;
+let tab = "call";
+
+const ERRORS = {
+  UNAUTHORIZED: "ログインが切れました。招待コードでログインし直してください。",
+  BAD_CODE: "招待コードが違うか、期限が切れています（コードは1回だけ・3日間有効）。管理者に出し直してもらってください。",
+  ADMIN_ONLY: "管理者だけができる操作です。",
+  NO_PHONE: "先に、あなたの携帯番号を入れてください。",
+  OUT_OF_HOURS: "かける時間帯の外です。",
+  BUSY: "いまの通話が終わるのを待っています。",
+  RESULT_FIRST: "先に、いまの相手の結果を押してください。",
+  DAILY_CAP: "今日の上限に達しました。",
+  AGENT_ABSENT: "待機室にいません。「待機室に入る」で 050 にかけてください。",
+  NO_TEST_TARGET: "試験モードです。許可した番号で、いまかけられる相手がいません。",
+  LIST_EMPTY: "名簿に、いまかけられる相手がいません。",
+  TWILIO_ERROR: "電話会社とのやりとりでエラーが出ました。",
+  DB_ERROR: "名簿の読み書きでエラーが出ました。",
+  BAD_PHONE: "電話番号の形が違います（日本の番号だけ。050 は入れられません）。",
+  PHONE_TAKEN: "その携帯番号は、ほかのメンバーが使っています。",
+  BAD_NAME: "名前を入れてください。",
+  SELF: "自分自身を止めたり、営業担当に変えたりはできません。",
+  INACTIVE: "止めているメンバーです。先に「戻す」を押してください。",
+  BAD_SETTINGS: "設定の数字が正しくありません。",
+  BAD_PIN: "暗証番号は4桁の数字にしてください（1111・1234 のような番号は使えません）。",
+  APP_NOT_CONFIGURED: "サーバー側の設定がまだです。",
+};
+// 自動発信を止める理由（待っても解決しないもの）
+const STOP_ON = new Set(["UNAUTHORIZED", "NO_PHONE", "OUT_OF_HOURS", "DAILY_CAP", "NO_TEST_TARGET",
+  "LIST_EMPTY", "TWILIO_ERROR", "DB_ERROR", "APP_NOT_CONFIGURED"]);
+
+async function call(path, body, raw = false) {
+  const res = await fetch(API + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "x-session": session, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (raw && res.ok) return await res.text();
+  let data = {};
+  try { data = await res.json(); } catch { /* */ }
+  if (!res.ok) {
+    const e = Object.assign(new Error(data.error || "HTTP_" + res.status), { code: data.error });
+    if (e.code === "UNAUTHORIZED") signedOut();
+    throw e;
+  }
+  return data;
+}
+const errText = (e, fallback) => ERRORS[e.code] || fallback;
+
+function message(text, error = false, id = "msg") {
+  const el = $(id);
+  el.textContent = text;
+  el.classList.toggle("err", error);
+}
+
+function chip(text, cls) {
+  const s = document.createElement("span");
+  s.className = "chip " + (cls || "");
+  s.textContent = text;
+  return s;
+}
+const el = (tag, props = {}, ...children) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+};
+
+// ---- アプリ（iPhone・Android）の機能。ブラウザで開いたときは代わりの方法で ----
+const native = (msg) => {
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.native;
+  if (h) { h.postMessage(msg); return true; }
+  const a = window.SalesDialerAndroid;
+  if (a && a.post) { a.post(JSON.stringify(msg)); return true; }
+  return false;
+};
+// ブラウザで、マウスで操作している（＝PC）とき。アプリの中では false
+const IS_PC = !(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.native) &&
+  !window.SalesDialerAndroid && window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+function copyText(text) {
+  if (native({ action: "copy", text })) return Promise.resolve();
+  return navigator.clipboard.writeText(text);
+}
+function shareFile(name, text) {
+  if (native({ action: "share", name, text })) return;
+  const a = el("a", { href: URL.createObjectURL(new Blob([text], { type: "text/csv" })), download: name });
+  a.click();
+}
+
+// ---- 画面の切り替え ----
+function signedOut() {
+  session = ""; store.clear(); auto = false; state = null;
+  $("appView").classList.add("hidden");
+  $("loginView").classList.remove("hidden");
+}
+function showApp() {
+  $("loginView").classList.add("hidden");
+  $("appView").classList.remove("hidden");
+}
+for (const b of document.querySelectorAll("#tabs button")) {
+  b.addEventListener("click", () => {
+    tab = b.dataset.tab;
+    for (const x of document.querySelectorAll("#tabs button")) x.classList.toggle("on", x === b);
+    $("callView").classList.toggle("hidden", tab !== "call");
+    $("adminView").classList.toggle("hidden", tab !== "admin");
+    if (tab === "admin") loadAdmin();
+  });
+}
+
+// ---- ログイン ----
+$("loginBtn").addEventListener("click", async () => {
+  const code = $("code").value.trim();
+  if (!code) return;
+  $("loginBtn").disabled = true;
+  try {
+    const r = await fetch(API + "/login", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(), { code: data.error });
+    session = data.token; store.set(session);
+    $("code").value = ""; message("", false, "loginMsg");
+    showApp(); refresh();
+  } catch (e) {
+    message(errText(e, "ログインできませんでした。電波を確かめてください。"), true, "loginMsg");
+  } finally {
+    $("loginBtn").disabled = false;
+  }
+});
+$("logout").addEventListener("click", async () => {
+  if (!confirm("この端末からログアウトします。もう一度入るには、新しい招待コードが要ります。")) return;
+  try { await call("/logout", {}); } catch { /* */ }
+  signedOut();
+});
+
+// ---- 発信の画面 ----
+const STATUS_TEXT = {
+  dialing: "発信しています…", queued: "発信しています…", initiated: "発信しています…",
+  ringing: "呼び出し中…", "in-progress": "つながりました", answered: "つながりました",
+  completed: "通話が終わりました", busy: "話し中でした", "no-answer": "出ませんでした",
+  failed: "かかりませんでした", canceled: "取り消しました",
+};
+
+let phoneEditing = false;
+let pinEditing = false;
+function render() {
+  const chips = $("chips");
+  chips.replaceChildren();
+  if (!state) { chips.append(chip("つながっていません", "ng")); return; }
+  $("tenantName").textContent = state.tenant || "自動発信";
+  $("who").textContent = state.me.name + "（" + (state.me.role === "admin" ? "管理者" : "営業担当") + "）";
+  $("adminTab").classList.toggle("hidden", state.me.role !== "admin");
+  $("phoneCard").classList.toggle("hidden", state.me.hasPhone && !phoneEditing);
+  const needPin = !state.me.hasPin || state.me.pinLocked;
+  $("pinCard").classList.toggle("hidden", !needPin && !pinEditing);
+  if (state.me.pinLocked && !pinEditing) {
+    message("暗証番号を続けて間違えたため、待機室に入れなくなっています。新しい暗証番号を決めてください。", true, "pinMsg");
+  }
+
+  if (state.testOnly) chips.append(chip("試験モード", "warn"));
+  if (needPin) chips.append(chip("暗証番号：未設定", "ng"));
+  chips.append(state.agentPresent === true ? chip("待機室：いる", "ok")
+    : state.agentPresent === false ? chip("待機室：いない", "ng") : chip("待機室：不明", "warn"));
+  chips.append(state.withinHours ? chip("時間内（" + state.hours + "時）", "ok")
+    : chip("時間外（" + state.hours + "時）", "ng"));
+  chips.append(chip("今日 " + state.today + " / " + state.cap + " 件"));
+  chips.append(chip("名簿の残り " + state.remaining + " 件"));
+
+  const room = $("room");
+  room.classList.toggle("hidden",
+    !state.me.hasPhone || needPin || !state.roomNumber || state.agentPresent === true);
+  if (state.roomNumber) {
+    if (IS_PC) {
+      // PC は電話をかけられないので、スマホからかける番号を出す
+      room.removeAttribute("href");
+      room.textContent = "待機室へは、スマホから " + state.roomNumber.replace(/^\+81/, "0") + " に電話して入ってください";
+    } else {
+      room.href = "tel:" + state.roomNumber;
+    }
+  }
+  const c = state.call;
+  $("noCall").classList.toggle("hidden", !!c);
+  $("callInfo").classList.toggle("hidden", !c);
+  const human = c && c.answeredBy === "human";
+  $("results").classList.toggle("hidden", !(c && (c.needsResult || human)));
+  if (c) {
+    const ct = c.contact || {};
+    $("company").textContent = ct.company || "（会社名なし）";
+    $("person").textContent = ct.person ? ct.person + " 様" : "";
+    $("phone").textContent = ct.phone ? ct.phone.replace(/^\+81/, "0") : "";
+    $("phone").href = ct.phone ? "tel:" + ct.phone : "#";
+    $("memo").textContent = (ct.memo || "") + (ct.attempts > 1 ? "\n" + ct.attempts + " 回目" : "");
+    let st = STATUS_TEXT[c.status] || c.status;
+    if (c.answeredBy && c.answeredBy !== "human") st = "留守電でした";
+    else if (human && !c.needsResult) st = "通話中";
+    if (c.needsResult) st = "通話が終わりました。結果を押してください。";
+    $("callStatus").textContent = st;
+    $("hangup").classList.toggle("hidden", c.needsResult);
+  }
+  $("auto").textContent = auto ? "自動発信を止める" : "自動発信を始める";
+  $("auto").classList.toggle("stop", auto);
+}
+
+let refreshing = false;
+async function refresh() {
+  if (!session || refreshing) return;
+  refreshing = true;
+  try {
+    try {
+      state = await call("/state");
+      showApp();
+    } catch (e) {
+      state = null;
+      if (!session) return;
+      message(errText(e, "サーバーにつながりません。"), true);
+    }
+    render();
+    if (state) await maybeDial();
+  } finally {
+    refreshing = false;
+  }
+}
+
+function stopAuto() { auto = false; render(); }
+
+async function maybeDial() {
+  if (!auto || dialing || !state) return;
+  if (state.call) return; // 通話中・結果待ちのあいだはかけない
+  if (Date.now() - lastDialAt < 3000) return; // 次の相手まで少し間をあける
+  if (state.agentPresent !== true) {
+    // 待機室の電話を切ったら、自動発信も止める
+    message(ERRORS.AGENT_ABSENT, true);
+    stopAuto();
+    return;
+  }
+  dialing = true;
+  try {
+    const r = await call("/dial", {});
+    lastDialAt = Date.now();
+    message((r.company || "次の相手") + " にかけています。");
+  } catch (e) {
+    lastDialAt = Date.now();
+    message(errText(e, "発信できませんでした。"), true);
+    if (STOP_ON.has(e.code)) stopAuto();
+  } finally {
+    dialing = false;
+  }
+}
+
+$("auto").addEventListener("click", async () => {
+  auto = !auto;
+  message(auto ? "自動発信を始めました。" : "自動発信を止めました。いまの通話はそのまま続きます。");
+  render();
+  if (auto) { lastDialAt = 0; await refresh(); }
+});
+
+$("hangup").addEventListener("click", async () => {
+  if (!state?.call) return;
+  try { await call("/hangup", { id: state.call.id }); message("相手との通話を切りました。"); }
+  catch (e) { message(errText(e, "切れませんでした。"), true); }
+  refresh();
+});
+
+for (const b of document.querySelectorAll("#results button")) {
+  b.addEventListener("click", async () => {
+    if (!state?.call) return;
+    const r = b.dataset.r;
+    if (r === "dnc" && !confirm("この相手を「かけないで」一覧に入れます。二度とかけません。よろしいですか？")) return;
+    for (const x of document.querySelectorAll("#results button")) x.disabled = true;
+    try {
+      await call("/result", { id: state.call.id, result: r });
+      message("結果を記録しました：" + b.textContent);
+      lastDialAt = Date.now();
+    } catch (e) {
+      message(errText(e, "記録できませんでした。"), true);
+    } finally {
+      for (const x of document.querySelectorAll("#results button")) x.disabled = false;
+    }
+    refresh();
+  });
+}
+
+$("editPin").addEventListener("click", () => { pinEditing = true; render(); $("myPin").focus(); });
+$("savePin").addEventListener("click", async () => {
+  const pin = $("myPin").value.trim();
+  if (pin !== $("myPin2").value.trim()) {
+    message("2回入れた番号が違います。", true, "pinMsg");
+    return;
+  }
+  try {
+    await call("/pin", { pin });
+    pinEditing = false; $("myPin").value = ""; $("myPin2").value = "";
+    message("暗証番号を保存しました。", false, "pinMsg");
+    await refresh();
+  } catch (e) {
+    message(errText(e, "保存できませんでした。"), true, "pinMsg");
+  }
+});
+$("editPhone").addEventListener("click", () => { phoneEditing = true; render(); $("myPhone").focus(); });
+$("savePhone").addEventListener("click", async () => {
+  try {
+    await call("/phone", { phone: $("myPhone").value });
+    phoneEditing = false; $("myPhone").value = "";
+    message("携帯番号を保存しました。", false, "phoneMsg");
+    await refresh();
+  } catch (e) {
+    message(errText(e, "保存できませんでした。"), true, "phoneMsg");
+  }
+});
+
+// ---- 管理の画面 ----
+const LIST_LABEL = { pending: "まだ", calling: "かけている", retry: "もう一度", appo: "アポ",
+  rejected: "断られた", dnc: "かけないで", invalid: "番号違い", done: "3回出なかった" };
+let adminData = null;
+
+async function loadAdmin() {
+  try {
+    adminData = await call("/admin");
+  } catch (e) {
+    message(errText(e, "読み込めませんでした。"), true, "memberMsg");
+    return;
+  }
+  const d = adminData;
+  const rows = $("todayRows");
+  rows.replaceChildren(...d.members.filter((m) => m.active).map((m) =>
+    el("tr", {}, el("td", { textContent: m.name }), el("td", { className: "n", textContent: m.today.calls }),
+      el("td", { className: "n", textContent: m.today.talked }), el("td", { className: "n", textContent: m.today.appo }))));
+
+  $("members").replaceChildren(...d.members.map(memberRow));
+
+  const lc = $("listChips");
+  lc.replaceChildren();
+  const total = Object.values(d.list).reduce((a, b) => a + b, 0);
+  lc.append(chip("全部 " + total + " 件"));
+  for (const [k, label] of Object.entries(LIST_LABEL)) {
+    if (d.list[k]) lc.append(chip(label + " " + d.list[k], k === "appo" ? "ok" : ""));
+  }
+  lc.append(chip("かけないで一覧 " + d.dnc + " 件"));
+
+  const s = d.settings;
+  $("sCap").value = s.dailyCap; $("sStart").value = s.startHour; $("sEnd").value = s.endHour;
+  $("sTest").checked = s.testOnly;
+}
+
+function memberRow(m) {
+  const box = el("div", { className: "member" + (m.active ? "" : " off") });
+  const meta = (m.role === "admin" ? "管理者" : "営業担当") + "・" + (m.phone || "携帯 未登録") +
+    (m.active ? "" : "・止めています");
+  box.append(el("div", { className: "name", textContent: m.name }), el("div", { className: "meta", textContent: meta }));
+  const row = el("div", { className: "row" });
+  const edit = el("button", { textContent: "変える" });
+  edit.onclick = () => editMember(m);
+  const inv = el("button", { textContent: "招待コード" });
+  inv.onclick = () => issueInvite(m);
+  inv.disabled = !m.active;
+  const act = el("button", { textContent: m.active ? "止める" : "戻す" });
+  act.onclick = async () => {
+    if (m.active && !confirm(m.name + " さんを止めます。すべての端末からすぐログアウトされ、待機室にも入れなくなります。")) return;
+    try { await call("/active", { id: m.id, active: !m.active }); message("", false, "memberMsg"); }
+    catch (e) { message(errText(e, "変えられませんでした。"), true, "memberMsg"); }
+    loadAdmin();
+  };
+  row.append(edit, inv, act);
+  box.append(row);
+  return box;
+}
+
+async function editMember(m) {
+  const name = prompt("名前", m.name);
+  if (name === null) return;
+  const phone = prompt("携帯番号（空にすると消します）", m.phone);
+  if (phone === null) return;
+  const role = confirm("管理者にしますか？（OK＝管理者、キャンセル＝営業担当）") ? "admin" : "agent";
+  try {
+    await call("/member", { id: m.id, name, phone, role });
+    message("変えました。", false, "memberMsg");
+  } catch (e) {
+    message(errText(e, "変えられませんでした。"), true, "memberMsg");
+  }
+  loadAdmin();
+}
+
+async function issueInvite(m) {
+  if (!confirm(m.name + " さんの招待コードを出します。前に出したコードは使えなくなります（ログイン中の端末はそのまま）。")) return;
+  try {
+    const r = await call("/invite", { id: m.id });
+    showInvite(m.name, r);
+  } catch (e) {
+    message(errText(e, "出せませんでした。"), true, "memberMsg");
+  }
+}
+function showInvite(name, r) {
+  $("inviteFor").textContent = name + " さんの招待コード";
+  $("inviteCode").textContent = r.code;
+  const until = new Date(r.expiresAt).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  $("inviteNote").textContent = "本人に伝えて、アプリで入れてもらってください。1回だけ使えます（" + until + " まで）。この画面を閉じると、もう表示できません。";
+  $("inviteBox").classList.remove("hidden");
+}
+$("inviteCopy").addEventListener("click", async () => {
+  try { await copyText($("inviteCode").textContent); message("コピーしました。", false, "memberMsg"); }
+  catch { message("コピーできませんでした。", true, "memberMsg"); }
+});
+$("inviteClose").addEventListener("click", () => {
+  $("inviteCode").textContent = "";
+  $("inviteBox").classList.add("hidden");
+});
+
+$("mSave").addEventListener("click", async () => {
+  const name = $("mName").value.trim();
+  try {
+    const r = await call("/member", { name, phone: $("mPhone").value, role: $("mRole").value });
+    $("mName").value = ""; $("mPhone").value = ""; $("mRole").value = "agent";
+    $("addMember").open = false;
+    const inv = await call("/invite", { id: r.id });
+    showInvite(name, inv);
+    message("", false, "memberMsg");
+  } catch (e) {
+    message(errText(e, "追加できませんでした。"), true, "memberMsg");
+  }
+  loadAdmin();
+});
+
+$("sSave").addEventListener("click", async () => {
+  const body = { dailyCap: Number($("sCap").value), startHour: Number($("sStart").value),
+    endHour: Number($("sEnd").value), testOnly: $("sTest").checked };
+  if (adminData && adminData.settings.testOnly && !body.testOnly &&
+    !confirm("試験モードを外します。名簿の全員に本当に電話がかかるようになります。よろしいですか？")) return;
+  try {
+    await call("/settings", body);
+    message("保存しました。", false, "settingsMsg");
+  } catch (e) {
+    message(errText(e, "保存できませんでした。"), true, "settingsMsg");
+  }
+  loadAdmin(); refresh();
+});
+
+$("export").addEventListener("click", async () => {
+  try {
+    const csv = await call("/export", undefined, true);
+    const d = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+    shareFile("名簿と結果_" + d + ".csv", csv);
+  } catch (e) {
+    message(errText(e, "書き出せませんでした。"), true, "importMsg");
+  }
+});
+
+// ---- 名簿の取り込み ----
+let pending = [];
+function parseTable(text) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n").filter((l) => l.trim());
+  if (!lines.length) return [];
+  const sep = lines[0].includes("\t") ? "\t" : ",";
+  const split = (line) => {
+    if (sep === "\t") return line.split("\t");
+    // CSV（"…" の中のカンマに対応）
+    const out = []; let cur = ""; let q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) { if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+      else if (ch === '"') q = true; else if (ch === ",") { out.push(cur); cur = ""; } else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  };
+  let rows = lines.map(split);
+  // 見出し行があれば列を探す
+  let idx = { company: 0, person: 1, phone: 2, memo: 3 };
+  const head = rows[0].map((h) => h.trim());
+  if (head.some((h) => /電話|TEL|tel|番号/.test(h))) {
+    const find = (re, d) => { const i = head.findIndex((h) => re.test(h)); return i < 0 ? d : i; };
+    idx = {
+      company: find(/会社|社名|企業|法人/, -1),
+      person: find(/担当|氏名|名前/, -1),
+      phone: find(/電話|TEL|tel|番号/, -1),
+      memo: find(/メモ|備考/, -1),
+    };
+    rows = rows.slice(1);
+  }
+  const get = (r, i) => (i >= 0 && r[i] !== undefined ? String(r[i]).trim() : "");
+  return rows.map((r) => ({ company: get(r, idx.company), person: get(r, idx.person),
+    phone: get(r, idx.phone), memo: get(r, idx.memo) }));
+}
+
+$("file").addEventListener("change", async () => {
+  const f = $("file").files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  let text = new TextDecoder("utf-8").decode(buf);
+  if (text.includes("�")) {
+    try { text = new TextDecoder("shift_jis").decode(buf); } catch { /* */ }
+  }
+  $("paste").value = text;
+  $("preview").click();
+});
+
+$("preview").addEventListener("click", () => {
+  pending = parseTable($("paste").value);
+  const withPhone = pending.filter((r) => r.phone);
+  $("send").disabled = withPhone.length === 0;
+  if (!pending.length) { message("読み取れる行がありません。", true, "importMsg"); return; }
+  const first = withPhone[0];
+  message(pending.length + " 行を読み取りました（電話番号あり " + withPhone.length + " 行）。" +
+    (first ? "1件目：" + (first.company || "（会社名なし）") + " / " + first.phone : ""), false, "importMsg");
+});
+
+$("send").addEventListener("click", async () => {
+  const rows = pending.filter((r) => r.phone);
+  if (!rows.length) return;
+  $("send").disabled = true;
+  try {
+    let added = 0, duplicate = 0, invalid = 0;
+    for (let i = 0; i < rows.length; i += 2000) {
+      const r = await call("/import", { rows: rows.slice(i, i + 2000) });
+      added += r.added; duplicate += r.duplicate; invalid += r.invalid;
+    }
+    message("取り込みました：新しく " + added + " 件、すでにある番号 " + duplicate + " 件、番号の形が違う " + invalid + " 件。", false, "importMsg");
+    $("paste").value = ""; pending = [];
+  } catch (e) {
+    message(errText(e, "取り込めませんでした。"), true, "importMsg");
+    $("send").disabled = false;
+  }
+  loadAdmin(); refresh();
+});
+
+// ---- はじめ ----
+if (session) { showApp(); refresh(); } else signedOut();
+setInterval(() => { if (tab === "call" || auto) refresh(); }, 2000);
