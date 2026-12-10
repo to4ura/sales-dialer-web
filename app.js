@@ -34,8 +34,9 @@ const ERRORS = {
   BAD_PHONE: "電話番号の形が違います（日本の番号だけ。050 は入れられません）。",
   PHONE_TAKEN: "その携帯番号は、ほかのメンバーが使っています。",
   BAD_NAME: "名前を入れてください。",
-  SELF: "自分自身を止めたり、営業担当に変えたりはできません。",
+  SELF: "自分自身を止めたり、削除したり、営業担当に変えたりはできません。",
   INACTIVE: "止めているメンバーです。先に「戻す」を押してください。",
+  STILL_ACTIVE: "削除できるのは止めたメンバーだけです。先に「止める」を押してください。",
   BAD_SETTINGS: "設定の数字が正しくありません。",
   APP_NOT_CONFIGURED: "サーバー側の設定がまだです。",
 };
@@ -352,6 +353,17 @@ function memberRow(m) {
     loadAdmin();
   };
   row.append(edit, inv, act);
+  if (!m.active) {
+    // 消せるのは止めた人だけ（間違えて消さないように）
+    const del = el("button", { textContent: "削除", className: "r-dnc" });
+    del.onclick = async () => {
+      if (!confirm(m.name + " さんを削除します。元に戻せません。発信の記録は残りますが、担当者の名前は空になります。")) return;
+      try { await call("/remove", { id: m.id }); message(m.name + " さんを削除しました。", false, "memberMsg"); }
+      catch (e) { message(errText(e, "削除できませんでした。"), true, "memberMsg"); }
+      loadAdmin();
+    };
+    row.append(del);
+  }
   box.append(row);
   return box;
 }
