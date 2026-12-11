@@ -19,8 +19,7 @@ let tab = "call";
 
 const ERRORS = {
   UNAUTHORIZED: "ログインが切れました。招待コードでログインし直してください。",
-  BAD_CODE: "招待コードが違うか、期限が切れています（コードは1回だけ・3日間有効）。管理者に出し直してもらってください。",
-  ADMIN_ONLY: "管理者だけができる操作です。",
+  BAD_CODE: "招待コードが違うか、期限が切れています（コードは1回だけ・3日間有効）。仲間に出し直してもらってください。",
   NO_PHONE: "先に、あなたの携帯番号を入れてください。",
   OUT_OF_HOURS: "かける時間帯の外です。",
   BUSY: "いまの通話が終わるのを待っています。",
@@ -34,7 +33,7 @@ const ERRORS = {
   BAD_PHONE: "電話番号の形が違います（日本の番号だけ。050 は入れられません）。",
   PHONE_TAKEN: "その携帯番号は、ほかのメンバーが使っています。",
   BAD_NAME: "名前を入れてください。",
-  SELF: "自分自身を止めたり、削除したり、営業担当に変えたりはできません。",
+  SELF: "自分自身を止めたり、削除したりはできません。",
   INACTIVE: "止めているメンバーです。先に「戻す」を押してください。",
   STILL_ACTIVE: "削除できるのは止めたメンバーだけです。先に「止める」を押してください。",
   BAD_SETTINGS: "設定の数字が正しくありません。",
@@ -161,8 +160,8 @@ function render() {
   chips.replaceChildren();
   if (!state) { chips.append(chip("つながっていません", "ng")); return; }
   $("tenantName").textContent = state.tenant || "自動発信";
-  $("who").textContent = state.me.name + "（" + (state.me.role === "admin" ? "管理者" : "営業担当") + "）";
-  $("adminTab").classList.toggle("hidden", state.me.role !== "admin");
+  $("who").textContent = state.me.name;
+  $("adminTab").classList.remove("hidden"); // 役割の区別なし：全員に管理タブを出す
   $("phoneCard").classList.toggle("hidden", state.me.hasPhone && !phoneEditing);
 
   if (state.testOnly) chips.append(chip("試験モード", "warn"));
@@ -336,7 +335,7 @@ async function loadAdmin() {
 
 function memberRow(m) {
   const box = el("div", { className: "member" + (m.active ? "" : " off") });
-  const meta = (m.role === "admin" ? "管理者" : "営業担当") + "・" + (m.phone || "携帯 未登録") +
+  const meta = (m.phone || "携帯 未登録") +
     (m.active ? "" : "・止めています");
   box.append(el("div", { className: "name", textContent: m.name }), el("div", { className: "meta", textContent: meta }));
   const row = el("div", { className: "row" });
@@ -373,9 +372,8 @@ async function editMember(m) {
   if (name === null) return;
   const phone = prompt("携帯番号（空にすると消します）", m.phone);
   if (phone === null) return;
-  const role = confirm("管理者にしますか？（OK＝管理者、キャンセル＝営業担当）") ? "admin" : "agent";
   try {
-    await call("/member", { id: m.id, name, phone, role });
+    await call("/member", { id: m.id, name, phone });
     message("変えました。", false, "memberMsg");
   } catch (e) {
     message(errText(e, "変えられませんでした。"), true, "memberMsg");
@@ -411,8 +409,8 @@ $("inviteClose").addEventListener("click", () => {
 $("mSave").addEventListener("click", async () => {
   const name = $("mName").value.trim();
   try {
-    const r = await call("/member", { name, phone: $("mPhone").value, role: $("mRole").value });
-    $("mName").value = ""; $("mPhone").value = ""; $("mRole").value = "agent";
+    const r = await call("/member", { name, phone: $("mPhone").value });
+    $("mName").value = ""; $("mPhone").value = "";
     $("addMember").open = false;
     const inv = await call("/invite", { id: r.id });
     showInvite(name, inv);

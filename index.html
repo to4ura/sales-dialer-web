@@ -84,7 +84,7 @@
     <h1>自動発信</h1>
     <div class="card">
       <h2>ログイン</h2>
-      <p class="hint">管理者からもらった招待コード（10文字）を入れてください。1回使うと、この端末はログインしたままになります。</p>
+      <p class="hint">仲間からもらった招待コード（10文字）を入れてください。1回使うと、この端末はログインしたままになります。</p>
       <input id="code" inputmode="email" autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false"
         placeholder="ABCDE-23456" maxlength="20">
       <div class="row"><button id="loginBtn" class="primary">ログイン</button></div>
@@ -98,7 +98,7 @@
     <div class="who" id="who"></div>
     <div class="tabs" id="tabs">
       <button data-tab="call" class="on">発信</button>
-      <button data-tab="admin" id="adminTab" class="hidden">管理</button>
+      <button data-tab="admin" id="adminTab">管理</button>
     </div>
 
     <!-- 発信 -->
@@ -173,9 +173,6 @@
           <summary>メンバーを追加する</summary>
           <label>名前<input id="mName" maxlength="50"></label>
           <label>携帯番号（待機室に入るときにかける携帯。あとで本人が入れてもよい）<input id="mPhone" type="tel" inputmode="tel"></label>
-          <label>役割
-            <select id="mRole"><option value="agent">営業担当</option><option value="admin">管理者</option></select>
-          </label>
           <div class="row"><button id="mSave">追加して招待コードを出す</button></div>
         </details>
         <div id="inviteBox" class="hidden">
