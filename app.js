@@ -39,6 +39,9 @@ const ERRORS = {
   BAD_SETTINGS: "設定の数字が正しくありません。",
   APP_NOT_CONFIGURED: "サーバー側の設定がまだです。",
   NO_AI: "AI の鍵がまだ設定されていません（サーバー側の設定）。",
+  NO_VOICE_KEY: "この AI の鍵がまだ設定されていません（サーバー側の設定）。",
+  VOICE_KEY: "この AI の鍵が正しくないようです（サーバー側の設定）。",
+  VOICE_FAILED: "声の AI につなげませんでした。少し待ってからもう一度。",
   BAD_TALK: "台本の欄が空いているか、長すぎます。",
   AI_LIMIT: "AI の試しを使いすぎています。1時間ほど待ってください。",
   AI_BUSY: "AI が混み合っています。少し待ってからもう一度。",
@@ -812,3 +815,303 @@ $("aiReset").addEventListener("click", () => {
   aiLoadScript();
 });
 aiLoadScript();
+
+// ---- 声で比べる（PC のマイク。電話はかけない。2026-12-14） ----
+// OpenAI Realtime は WebRTC、Gemini Live は WebSocket で、サーバーから受け取った数分で切れる一時キーを使う。
+// Claude は文字の AI なので、ブラウザの聞き取り・読み上げで仮に声にする（本番の声は Twilio が担当）。
+// 「返事までの秒数」は、あなたの声が止まってから AI の声が出始めるまでの目安。
+// 「料金」は公式の単価（2026-12-14）から出した目安（1ドル＝155円。聞き取りの小さな料金は入れていない）。
+const VC_PRICE = { // 100万トークンあたりのドル
+  "openai": { ain: 32, acache: 0.4, aout: 64, tin: 4, tcache: 0.4, tout: 24 },
+  "openai-mini": { ain: 10, acache: 0.3, aout: 20, tin: 0.6, tcache: 0.06, tout: 2.4 },
+  "gemini": { ain: 3, aout: 12, tin: 0.75, tout: 4.5 },
+  "claude": { tin: 0.1, tout: 0.5 },
+};
+const VC_YEN = 155;
+const VC_MAX_MS = 5 * 60 * 1000;
+const VC_LOUD = 0.02; // これより大きいマイクの音を「話している」とみなす
+let vc = null;
+
+function vcLine(who, text) {
+  if (!vc || !text || !text.trim()) return;
+  vc.lines.push({ who, text: text.trim() });
+  const box = $("vcTalk");
+  box.append(el("div", { className: "bubble " + who, textContent: text.trim() }));
+  box.scrollTop = box.scrollHeight;
+}
+function vcStats() {
+  if (!vc) return;
+  const w = vc.waits;
+  const avg = w.length ? w.reduce((a, b) => a + b, 0) / w.length : 0;
+  const sec = Math.round((Date.now() - vc.started) / 1000);
+  $("vcStats").textContent = vc.label + "　通話 " + Math.floor(sec / 60) + "分" + (sec % 60) + "秒" +
+    (w.length ? "　返事まで：最後 " + (w[w.length - 1] / 1000).toFixed(1) + "秒・平均 " + (avg / 1000).toFixed(1) + "秒" : "") +
+    "　AI の料金の目安：約" + (vc.usd * VC_YEN).toFixed(1) + "円";
+}
+// AI の声が出始めたとき。直前にあなたが話していれば、その終わりからの秒数を記録する。
+function vcAiStarted() {
+  if (!vc) return;
+  const now = performance.now();
+  if (vc.userSpoke && vc.lastLoud > vc.lastAi) vc.waits.push(now - vc.lastLoud);
+  vc.userSpoke = false;
+  vc.lastAi = now;
+  vcStats();
+}
+// 音の大きさを見る（マイク＝あなた、出力＝AI）。
+function vcLevel(stream, ctx) {
+  const an = ctx.createAnalyser();
+  an.fftSize = 1024;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const buf = new Float32Array(an.fftSize);
+  return () => {
+    an.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (const v of buf) sum += v * v;
+    return Math.sqrt(sum / buf.length);
+  };
+}
+function vcWatch(micLevel, aiLevel) {
+  let aiLoud = false;
+  vc.timer = setInterval(() => {
+    if (!vc) return;
+    const now = performance.now();
+    if (micLevel() > VC_LOUD) { vc.lastLoud = now; vc.userSpoke = true; }
+    if (aiLevel) {
+      const loud = aiLevel() > VC_LOUD;
+      if (loud && !aiLoud && now - vc.lastAi > 800) vcAiStarted();
+      if (loud) vc.lastAi = now;
+      aiLoud = loud;
+    }
+    if (Date.now() - vc.started > VC_MAX_MS) { vcStop("5分たったので切りました。"); return; }
+    vcStats();
+  }, 50);
+}
+function vcStop(note = "") {
+  const c = vc;
+  vc = null;
+  if (c) {
+    clearInterval(c.timer);
+    for (const f of c.cleanup) { try { f(); } catch { /* */ } }
+    for (const t of c.mic ? c.mic.getTracks() : []) t.stop();
+    if (c.ctx) c.ctx.close().catch(() => {});
+    const avg = c.waits.length ? c.waits.reduce((a, b) => a + b, 0) / c.waits.length / 1000 : null;
+    $("vcStats").textContent = c.label + "　返事まで平均 " + (avg === null ? "－" : avg.toFixed(1) + "秒") +
+      "（" + c.waits.length + "回）　AI の料金の目安：約" + (c.usd * VC_YEN).toFixed(1) + "円";
+  }
+  $("vcStart").disabled = false; $("vcStop").disabled = true; $("vcVendor").disabled = false;
+  message(note, false, "vcMsg");
+}
+function vcFail(e, fallback) {
+  vcStop("");
+  message(errText(e, fallback), true, "vcMsg");
+}
+
+async function vcOpenAI(s) {
+  const pc = new RTCPeerConnection();
+  vc.cleanup.push(() => pc.close());
+  const audio = new Audio();
+  audio.autoplay = true;
+  vc.cleanup.push(() => { audio.srcObject = null; });
+  pc.ontrack = (e) => {
+    audio.srcObject = e.streams[0];
+    if (vc) vcWatch(vc.micLevel, vcLevel(e.streams[0], vc.ctx));
+  };
+  pc.addTrack(vc.mic.getTracks()[0]);
+  const dc = pc.createDataChannel("oai-events");
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const res = await fetch("https://api.openai.com/v1/realtime/calls", {
+    method: "POST",
+    body: offer.sdp,
+    headers: { Authorization: "Bearer " + s.token, "Content-Type": "application/sdp" },
+  });
+  if (!res.ok) throw Object.assign(new Error("VOICE_FAILED"), { code: "VOICE_FAILED" });
+  await pc.setRemoteDescription({ type: "answer", sdp: await res.text() });
+  const p = VC_PRICE[s.vendor];
+  dc.addEventListener("open", () => {
+    dc.send(JSON.stringify({ type: "conversation.item.create",
+      item: { type: "message", role: "user", content: [{ type: "input_text", text: s.opening }] } }));
+    dc.send(JSON.stringify({ type: "response.create" }));
+  });
+  dc.addEventListener("message", (e) => {
+    if (!vc) return;
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    if (ev.type === "conversation.item.input_audio_transcription.completed") vcLine("them", ev.transcript);
+    else if (ev.type === "response.output_audio_transcript.done") vcLine("ai", ev.transcript);
+    else if (ev.type === "response.done" && ev.response && ev.response.usage) {
+      const u = ev.response.usage;
+      const i = u.input_token_details || {}, o = u.output_token_details || {};
+      const c = i.cached_tokens_details || {};
+      const ca = c.audio_tokens || 0, ct = c.text_tokens || 0;
+      vc.usd += (((i.audio_tokens || 0) - ca) * p.ain + ca * p.acache + ((i.text_tokens || 0) - ct) * p.tin +
+        ct * p.tcache + (o.audio_tokens || 0) * p.aout + (o.text_tokens || 0) * p.tout) / 1e6;
+      vcStats();
+    } else if (ev.type === "error") {
+      message("OpenAI から：" + ((ev.error && ev.error.message) || "エラー"), true, "vcMsg");
+    }
+  });
+}
+
+function vcB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+function vcGemini(s) {
+  const p = VC_PRICE.gemini;
+  const ws = new WebSocket("wss://generativelanguage.googleapis.com/ws/" +
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=" +
+    encodeURIComponent(s.token));
+  vc.cleanup.push(() => ws.close(1000));
+  // 再生（24kHz の PCM16 を順番に鳴らす）
+  const out = new AudioContext({ sampleRate: 24000 });
+  vc.cleanup.push(() => out.close());
+  let next = 0;
+  let playing = [];
+  const stopPlayback = () => { for (const n of playing) { try { n.stop(); } catch { /* */ } } playing = []; next = 0; };
+  let them = "", ai = "", aiStarted = false;
+  // マイク（16kHz の PCM16 にして送る）
+  const inCtx = new AudioContext({ sampleRate: 16000 });
+  vc.cleanup.push(() => inCtx.close());
+  const src = inCtx.createMediaStreamSource(vc.mic);
+  const proc = inCtx.createScriptProcessor(2048, 1, 1);
+  let ready = false;
+  proc.onaudioprocess = (e) => {
+    if (!ready || ws.readyState !== WebSocket.OPEN) return;
+    const f = e.inputBuffer.getChannelData(0);
+    const pcm = new Int16Array(f.length);
+    for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
+    ws.send(JSON.stringify({ realtimeInput: { audio: { data: vcB64(new Uint8Array(pcm.buffer)), mimeType: "audio/pcm;rate=16000" } } }));
+  };
+  const mute = inCtx.createGain();
+  mute.gain.value = 0;
+  src.connect(proc); proc.connect(mute); mute.connect(inCtx.destination);
+  vcWatch(vc.micLevel, null);
+  ws.addEventListener("open", () => ws.send(JSON.stringify({ setup: s.setup })));
+  ws.addEventListener("close", (e) => {
+    if (vc && vc.vendor === "gemini") vcStop(e.code === 1000 ? "" : "Gemini との接続が切れました（" + e.code + (e.reason ? "：" + e.reason : "") + "）");
+  });
+  ws.addEventListener("message", async (e) => {
+    if (!vc) return;
+    let m;
+    try { m = JSON.parse(typeof e.data === "string" ? e.data : await e.data.text()); } catch { return; }
+    if (m.setupComplete) {
+      ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: s.opening }] }], turnComplete: true } }));
+      ready = true;
+    }
+    const sc = m.serverContent;
+    if (sc) {
+      if (sc.interrupted) stopPlayback();
+      if (sc.inputTranscription && sc.inputTranscription.text) them += sc.inputTranscription.text;
+      if (sc.outputTranscription && sc.outputTranscription.text) {
+        if (them) { vcLine("them", them); them = ""; }
+        ai += sc.outputTranscription.text;
+      }
+      for (const part of (sc.modelTurn && sc.modelTurn.parts) || []) {
+        if (!part.inlineData || !part.inlineData.data) continue;
+        if (!aiStarted) { aiStarted = true; vcAiStarted(); }
+        const bin = atob(part.inlineData.data);
+        const pcm = new Int16Array(bin.length >> 1);
+        for (let i = 0; i < pcm.length; i++) pcm[i] = (bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8)) << 16 >> 16;
+        const buf = out.createBuffer(1, pcm.length, 24000);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 0x8000;
+        const node = out.createBufferSource();
+        node.buffer = buf;
+        node.connect(out.destination);
+        next = Math.max(next, out.currentTime + 0.05);
+        node.start(next);
+        next += buf.duration;
+        playing.push(node);
+        node.onended = () => { playing = playing.filter((n) => n !== node); };
+      }
+      if (sc.turnComplete || sc.interrupted) {
+        if (them) { vcLine("them", them); them = ""; }
+        if (ai) { vcLine("ai", ai); ai = ""; }
+        aiStarted = false;
+      }
+    }
+    if (m.usageMetadata) {
+      // 1回の返事ごとの量として足す（目安）
+      const sum = (list, mod) => (list || []).filter((d) => d.modality === mod).reduce((a, d) => a + (d.tokenCount || 0), 0);
+      const u = m.usageMetadata;
+      vc.usd += (sum(u.promptTokensDetails, "AUDIO") * p.ain + sum(u.promptTokensDetails, "TEXT") * p.tin +
+        sum(u.responseTokensDetails, "AUDIO") * p.aout + sum(u.responseTokensDetails, "TEXT") * p.tout) / 1e6;
+      vcStats();
+    }
+    if (m.goAway) message("Gemini からまもなく切ると連絡がありました。", false, "vcMsg");
+  });
+}
+
+function vcClaude() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Rec || !window.speechSynthesis) throw Object.assign(new Error("NO_SPEECH"), { code: "NO_SPEECH" });
+  const p = VC_PRICE.claude;
+  const history = [];
+  const rec = new Rec();
+  rec.lang = "ja-JP";
+  rec.interimResults = false;
+  rec.continuous = false;
+  let listening = false;
+  const listen = () => { if (vc && !listening) { try { rec.start(); listening = true; } catch { /* */ } } };
+  vc.cleanup.push(() => { rec.abort(); speechSynthesis.cancel(); });
+  rec.onend = () => { listening = false; if (vc && !vc.thinking && !speechSynthesis.speaking) setTimeout(listen, 200); };
+  rec.onresult = (e) => {
+    const text = Array.from(e.results).map((r) => r[0].transcript).join("");
+    if (!text.trim()) return;
+    vcLine("them", text);
+    history.push({ who: "them", text: text.trim() });
+    ask();
+  };
+  const ask = async () => {
+    vc.thinking = true;
+    try {
+      const r = await call("/talk", { mode: $("aiMode").value, script: aiScript(), history });
+      if (!vc) return;
+      // Claude の料金の目安（台本と会話で 入力 約2,500＋出力 約100 トークン/回）
+      vc.usd += (2500 * p.tin + 100 * p.tout) / 1e6;
+      history.push({ who: "ai", text: r.say });
+      vcLine("ai", r.say + (r.action !== "continue" ? "（" + (ACTION_LABEL[r.action] || r.action) + "）" : ""));
+      const u = new SpeechSynthesisUtterance(r.say);
+      u.lang = "ja-JP";
+      u.onstart = () => vcAiStarted();
+      u.onend = () => { if (!vc) return; if (r.action !== "continue") vcStop("電話はここで終わりです。"); else listen(); };
+      vc.thinking = false;
+      speechSynthesis.speak(u);
+    } catch (e) {
+      vc && (vc.thinking = false);
+      vcFail(e, "AI の返事を受け取れませんでした。");
+    }
+  };
+  vcWatch(vc.micLevel, null);
+  ask();
+}
+
+$("vcStart").addEventListener("click", async () => {
+  if (vc) return;
+  const vendor = $("vcVendor").value;
+  $("vcStart").disabled = true; $("vcVendor").disabled = true;
+  $("vcTalk").replaceChildren();
+  message("つないでいます…", false, "vcMsg");
+  try {
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const ctx = new AudioContext();
+    vc = { vendor, label: $("vcVendor").selectedOptions[0].textContent.replace(/（.*$/, ""), lines: [], waits: [],
+      usd: 0, started: Date.now(), lastLoud: 0, lastAi: 0, userSpoke: false, cleanup: [], mic, ctx, timer: 0 };
+    vc.micLevel = vcLevel(mic, ctx);
+    $("vcStop").disabled = false;
+    if (vendor === "claude") await vcClaude();
+    else {
+      const s = await call("/voice", { vendor, mode: $("aiMode").value, script: aiScript() });
+      if (!vc) return;
+      if (vendor === "gemini") await vcGemini(s); else await vcOpenAI(s);
+    }
+    message("つながりました。AI が先に話します。相手役として答えてください。", false, "vcMsg");
+  } catch (e) {
+    if (e && e.name === "NotAllowedError") { vcStop(""); message("マイクを使う許可が必要です。", true, "vcMsg"); return; }
+    if (e && e.code === "NO_SPEECH") { vcStop(""); message("このブラウザは声の聞き取りができません（Chrome で試してください）。", true, "vcMsg"); return; }
+    vcFail(e, "声の AI につなげませんでした。");
+  }
+});
+$("vcStop").addEventListener("click", () => vcStop("切りました。"));

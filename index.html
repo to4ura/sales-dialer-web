@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' https://vtgezvogsxcovaerercv.supabase.co; worker-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self' https://vtgezvogsxcovaerercv.supabase.co https://api.openai.com wss://generativelanguage.googleapis.com; media-src 'self' blob: mediastream:; worker-src 'self'; img-src 'self' data: blob:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1d4f91">
@@ -193,6 +193,22 @@
           <div class="row"><button id="aiSend">話す</button><button id="aiUndo">1つ戻す</button></div>
         </div>
         <div class="msg" id="aiMsg"></div>
+      </section>
+      <section class="card">
+        <h2>声で比べる（PC のマイク・電話はかけません）</h2>
+        <p class="hint">上の台本と電話の型のまま、マイクで AI と話します。あなたが電話の相手役です。AI の声がマイクに入らないよう、ヘッドホンやイヤホンで試してください。1回5分で自動で切れます。</p>
+        <label>比べる AI
+          <select id="vcVendor">
+            <option value="openai">OpenAI Realtime（gpt-realtime-2.1）</option>
+            <option value="openai-mini">OpenAI Realtime mini（gpt-realtime-2.1-mini）</option>
+            <option value="gemini">Gemini Live（gemini-4-live）</option>
+            <option value="claude">Claude（文字の AI。声はブラウザの仮の声）</option>
+          </select>
+        </label>
+        <div class="row"><button id="vcStart" class="primary">話し始める</button><button id="vcStop" disabled>切る</button></div>
+        <p class="hint" id="vcStats"></p>
+        <div class="talk" id="vcTalk"></div>
+        <div class="msg" id="vcMsg"></div>
       </section>
     </div>
 
