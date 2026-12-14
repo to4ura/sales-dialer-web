@@ -38,6 +38,13 @@ const ERRORS = {
   STILL_ACTIVE: "削除できるのは止めたメンバーだけです。先に「止める」を押してください。",
   BAD_SETTINGS: "設定の数字が正しくありません。",
   APP_NOT_CONFIGURED: "サーバー側の設定がまだです。",
+  NO_AI: "AI の鍵がまだ設定されていません（サーバー側の設定）。",
+  BAD_TALK: "台本の欄が空いているか、長すぎます。",
+  AI_LIMIT: "AI の試しを使いすぎています。1時間ほど待ってください。",
+  AI_BUSY: "AI が混み合っています。少し待ってからもう一度。",
+  AI_KEY: "AI の鍵が正しくありません（サーバー側の設定）。",
+  AI_REFUSED: "AI がこの内容には答えられないと返しました。台本を見直してください。",
+  AI_FAILED: "AI の返事を受け取れませんでした。もう一度押してください。",
 };
 // 自動発信を止める理由（待っても解決しないもの）
 const STOP_ON = new Set(["UNAUTHORIZED", "NO_PHONE", "OUT_OF_HOURS", "DAILY_CAP", "NO_TEST_TARGET",
@@ -116,6 +123,7 @@ for (const b of document.querySelectorAll("#tabs button")) {
     for (const x of document.querySelectorAll("#tabs button")) x.classList.toggle("on", x === b);
     $("callView").classList.toggle("hidden", tab !== "call");
     $("adminView").classList.toggle("hidden", tab !== "admin");
+    $("aiView").classList.toggle("hidden", tab !== "ai");
     if (tab === "admin") loadAdmin();
   });
 }
@@ -710,3 +718,97 @@ $("send").addEventListener("click", async () => {
 // ---- はじめ ----
 if (session) { showApp(); refresh(); } else signedOut();
 setInterval(() => { if (tab === "call" || auto) refresh(); }, 2000);
+
+// ---- AI 試し（電話は使わない。相手役を文字で打つと、AI が営業として返す） ----
+const AI_SCRIPT_NAME = "salesDialerAiScript";
+const AI_FIELDS = { company: "aiCompany", caller: "aiCaller", product: "aiProduct", goal: "aiGoal",
+  transferWhen: "aiTransfer", notes: "aiNotes" };
+const AI_SAMPLE = {
+  company: "株式会社回",
+  caller: "豊浦",
+  product: "電話営業を自動にするアプリです。名簿を入れるだけで順番に電話をかけ、相手が出たときだけ営業担当につなぎます。担当者は出た相手と話すだけなので、1日にかけられる数が増えます。",
+  goal: "15分のオンライン説明のアポ（日時を決める）",
+  transferWhen: "相手が興味を示したとき、詳しい話や値段を聞かれたとき、人と話したいと言われたとき",
+  notes: "値段は相手の使い方で変わるので、担当から説明すると答える。他社の悪口は言わない。",
+};
+const ACTION_LABEL = { continue: "続ける", transfer: "人に代わる", appointment: "アポ決定", end: "終える",
+  do_not_call: "今後かけない" };
+let aiHistory = [];
+let aiBusy = false;
+
+function aiLoadScript() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(AI_SCRIPT_NAME) || "null"); } catch { saved = null; }
+  const s = saved && typeof saved === "object" ? { ...AI_SAMPLE, ...saved } : AI_SAMPLE;
+  for (const [k, id] of Object.entries(AI_FIELDS)) $(id).value = typeof s[k] === "string" ? s[k] : "";
+}
+function aiScript() {
+  const s = {};
+  for (const [k, id] of Object.entries(AI_FIELDS)) s[k] = $(id).value.trim();
+  try { localStorage.setItem(AI_SCRIPT_NAME, JSON.stringify(s)); } catch { /* 保存できない端末 */ }
+  return s;
+}
+function aiRender(finished) {
+  const box = $("aiTalk");
+  box.replaceChildren();
+  for (const line of aiHistory) {
+    const b = el("div", { className: "bubble " + line.who, textContent: line.text });
+    if (line.who === "ai" && line.action) {
+      const tag = el("span", { className: "tag" });
+      tag.append(el("b", { textContent: ACTION_LABEL[line.action] || line.action }),
+        (line.appointment ? "・" + line.appointment : "") + "・" + (line.ms / 1000).toFixed(1) + "秒" +
+        (line.note ? "\nメモ：" + line.note : ""));
+      b.append(tag);
+    }
+    box.append(b);
+  }
+  box.scrollTop = box.scrollHeight;
+  $("aiInputBox").classList.toggle("hidden", finished || aiHistory.length === 0);
+  $("aiUndo").disabled = aiHistory.length < 2;
+}
+async function aiAsk() {
+  if (aiBusy) return;
+  aiBusy = true;
+  $("aiSend").disabled = true; $("aiStart").disabled = true;
+  message("AI が考えています…", false, "aiMsg");
+  try {
+    const history = aiHistory.map((l) => ({ who: l.who, text: l.text }));
+    const r = await call("/talk", { mode: $("aiMode").value, script: aiScript(), history });
+    aiHistory.push({ who: "ai", text: r.say, action: r.action, appointment: r.appointment, note: r.note, ms: r.ms });
+    const finished = r.action !== "continue";
+    aiRender(finished);
+    message(finished ? "電話はここで終わりです（" + (ACTION_LABEL[r.action] || r.action) + "）。もう一度試すときは上のボタンから。" : "", false, "aiMsg");
+  } catch (e) {
+    aiRender(false);
+    message(errText(e, "AI の返事を受け取れませんでした。"), true, "aiMsg");
+  } finally {
+    aiBusy = false;
+    $("aiSend").disabled = false; $("aiStart").disabled = false;
+  }
+}
+$("aiStart").addEventListener("click", () => {
+  aiHistory = [];
+  aiRender(false);
+  aiAsk();
+});
+$("aiSend").addEventListener("click", () => {
+  const text = $("aiSay").value.trim();
+  if (!text) return;
+  aiHistory.push({ who: "them", text });
+  $("aiSay").value = "";
+  aiRender(false);
+  aiAsk();
+});
+$("aiUndo").addEventListener("click", () => {
+  // 最後の「相手の発話＋AI の返事」を取り消す
+  if (aiHistory.length && aiHistory[aiHistory.length - 1].who === "ai") aiHistory.pop();
+  if (aiHistory.length > 1 && aiHistory[aiHistory.length - 1].who === "them") aiHistory.pop();
+  aiRender(false);
+  message("", false, "aiMsg");
+});
+$("aiReset").addEventListener("click", () => {
+  if (!confirm("台本を見本に戻しますか？いまの台本は消えます。")) return;
+  try { localStorage.removeItem(AI_SCRIPT_NAME); } catch { /* */ }
+  aiLoadScript();
+});
+aiLoadScript();

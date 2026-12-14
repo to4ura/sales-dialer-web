@@ -12,11 +12,11 @@
 <style>
   :root {
     --bg: #f4f6f9; --card: #fff; --ink: #1b2430; --sub: #5d6b7c; --line: #dde3ea;
-    --blue: #1d4f91; --green: #1f7a4d; --red: #b3261e; --amber: #9a6200;
+    --blue: #1d4f91; --green: #1f7a4d; --red: #b3261e; --amber: #9a6200; --aibg: #e8eff8;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #11161d; --card: #1a212b; --ink: #e8edf3; --sub: #9aa8b8; --line: #2b3542;
-      --blue: #6ea2e6; --green: #5cc28d; --red: #f08a82; --amber: #e0b04f; }
+      --blue: #6ea2e6; --green: #5cc28d; --red: #f08a82; --amber: #e0b04f; --aibg: #22324a; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
@@ -73,6 +73,12 @@
   .member .meta { font-size: 13px; color: var(--sub); }
   .member .row button { font-size: 14px; min-height: 38px; padding: 6px 8px; }
   .off { opacity: .55; }
+  .talk { display: flex; flex-direction: column; gap: 8px; max-height: 60vh; overflow-y: auto; margin: 8px 0; }
+  .bubble { padding: 8px 12px; border-radius: 12px; max-width: 85%; white-space: pre-wrap; }
+  .bubble.ai { background: var(--aibg); align-self: flex-start; }
+  .bubble.them { background: var(--bg); border: 1px solid var(--line); align-self: flex-end; }
+  .bubble .tag { display: block; font-size: 12px; color: var(--sub); margin-top: 4px; }
+  .bubble .tag b { color: var(--ink); }
   .code { font: 700 28px/1.2 ui-monospace, Menlo, monospace; letter-spacing: 2px; text-align: center;
     padding: 10px; border: 2px dashed var(--blue); border-radius: 10px; margin-top: 8px; }
 </style>
@@ -99,6 +105,7 @@
     <div class="tabs" id="tabs">
       <button data-tab="call" class="on">発信</button>
       <button data-tab="admin" id="adminTab">管理</button>
+      <button data-tab="ai">AI 試し</button>
     </div>
 
     <!-- 発信 -->
@@ -153,6 +160,39 @@
           <div class="row"><button id="editPhone">携帯番号を変える</button></div>
           <div class="row"><button id="logout">ログアウト</button></div>
         </details>
+      </section>
+    </div>
+
+    <!-- AI 試し（電話は使わない。相手役を文字で打って、AI の話し方を試す） -->
+    <div id="aiView" class="hidden">
+      <section class="card">
+        <h2>AI 営業の試し（電話はかけません）</h2>
+        <p class="hint">あなたが電話の相手（受付や担当者）になって文字を打つと、AI が営業として返します。台本を変えて、話し方や人に代わるタイミングを確かめてください。</p>
+        <label>電話の型
+          <select id="aiMode">
+            <option value="ai">A：AI と名乗る（AI の声）</option>
+            <option value="clone">B：本人として話す（本人に似せた声。聞かれたら AI と答える）</option>
+          </select>
+        </label>
+        <details id="aiScriptBox">
+          <summary>台本（この端末に保存されます）</summary>
+          <label>会社名<input id="aiCompany" maxlength="200"></label>
+          <label>名乗る名前<input id="aiCaller" maxlength="100"></label>
+          <label>案内すること・相手にとっての良さ<textarea id="aiProduct" maxlength="2000"></textarea></label>
+          <label>この電話で取りたいもの<input id="aiGoal" maxlength="500"></label>
+          <label>人に代わるとき<input id="aiTransfer" maxlength="500"></label>
+          <label>補足（よくある質問と答え・言ってはいけないこと）<textarea id="aiNotes" maxlength="2000"></textarea></label>
+          <div class="row"><button id="aiReset">見本に戻す</button></div>
+        </details>
+      </section>
+      <section class="card">
+        <div class="row"><button id="aiStart" class="primary">電話がつながったところから始める</button></div>
+        <div class="talk" id="aiTalk"></div>
+        <div id="aiInputBox" class="hidden">
+          <textarea id="aiSay" style="min-height:60px" maxlength="600" placeholder="相手として話すことを入れる（例：はい、◯◯でございます）"></textarea>
+          <div class="row"><button id="aiSend">話す</button><button id="aiUndo">1つ戻す</button></div>
+        </div>
+        <div class="msg" id="aiMsg"></div>
       </section>
     </div>
 
