@@ -898,7 +898,7 @@ function vcStop(note = "") {
     $("vcStats").textContent = c.label + "　返事まで平均 " + (avg === null ? "－" : avg.toFixed(1) + "秒") +
       "（" + c.waits.length + "回）　AI の料金の目安：約" + (c.usd * VC_YEN).toFixed(1) + "円";
   }
-  $("vcStart").disabled = false; $("vcStop").disabled = true; $("vcVendor").disabled = false;
+  $("vcStart").disabled = false; $("vcStop").disabled = true; $("vcVendor").disabled = false; $("vcVoice").disabled = false;
   message(note, false, "vcMsg");
 }
 function vcFail(e, fallback) {
@@ -958,9 +958,38 @@ function vcB64(bytes) {
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(bin);
 }
-function vcGemini(s) {
+async function vcGemini(s) {
   const p = VC_PRICE.gemini;
-  const ws = new WebSocket("wss://generativelanguage.googleapis.com/ws/" +
+  // マイク（16kHz の PCM16 にして送る）。AudioWorklet で約 40ms ずつ。先に用意してからつなぐ。
+  const inCtx = new AudioContext({ sampleRate: 16000 });
+  vc.cleanup.push(() => inCtx.close());
+  const src = inCtx.createMediaStreamSource(vc.mic);
+  let ready = false;
+  let ws = null;
+  const sendPcm = (buf) => {
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ realtimeInput: { audio: { data: vcB64(new Uint8Array(buf)), mimeType: "audio/pcm;rate=16000" } } }));
+  };
+  const mute = inCtx.createGain();
+  mute.gain.value = 0;
+  mute.connect(inCtx.destination);
+  if (inCtx.audioWorklet) {
+    await inCtx.audioWorklet.addModule("vc-mic-worklet.js");
+    if (!vc) return;
+    const node = new AudioWorkletNode(inCtx, "vc-mic");
+    node.port.onmessage = (e) => sendPcm(e.data);
+    src.connect(node); node.connect(mute);
+  } else {
+    const proc = inCtx.createScriptProcessor(1024, 1, 1);
+    proc.onaudioprocess = (e) => {
+      const f = e.inputBuffer.getChannelData(0);
+      const pcm = new Int16Array(f.length);
+      for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
+      sendPcm(pcm.buffer);
+    };
+    src.connect(proc); proc.connect(mute);
+  }
+  ws = new WebSocket("wss://generativelanguage.googleapis.com/ws/" +
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=" +
     encodeURIComponent(s.token));
   vc.cleanup.push(() => ws.close(1000));
@@ -971,22 +1000,6 @@ function vcGemini(s) {
   let playing = [];
   const stopPlayback = () => { for (const n of playing) { try { n.stop(); } catch { /* */ } } playing = []; next = 0; };
   let them = "", ai = "", aiStarted = false;
-  // マイク（16kHz の PCM16 にして送る）
-  const inCtx = new AudioContext({ sampleRate: 16000 });
-  vc.cleanup.push(() => inCtx.close());
-  const src = inCtx.createMediaStreamSource(vc.mic);
-  const proc = inCtx.createScriptProcessor(1024, 1, 1);
-  let ready = false;
-  proc.onaudioprocess = (e) => {
-    if (!ready || ws.readyState !== WebSocket.OPEN) return;
-    const f = e.inputBuffer.getChannelData(0);
-    const pcm = new Int16Array(f.length);
-    for (let i = 0; i < f.length; i++) pcm[i] = Math.max(-1, Math.min(1, f[i])) * 0x7fff;
-    ws.send(JSON.stringify({ realtimeInput: { audio: { data: vcB64(new Uint8Array(pcm.buffer)), mimeType: "audio/pcm;rate=16000" } } }));
-  };
-  const mute = inCtx.createGain();
-  mute.gain.value = 0;
-  src.connect(proc); proc.connect(mute); mute.connect(inCtx.destination);
   vcWatch(vc.micLevel, null);
   ws.addEventListener("open", () => ws.send(JSON.stringify({ setup: s.setup })));
   ws.addEventListener("close", (e) => {
@@ -1092,19 +1105,19 @@ function vcClaude() {
 $("vcStart").addEventListener("click", async () => {
   if (vc) return;
   const vendor = $("vcVendor").value;
-  $("vcStart").disabled = true; $("vcVendor").disabled = true;
+  $("vcStart").disabled = true; $("vcVendor").disabled = true; $("vcVoice").disabled = true;
   $("vcTalk").replaceChildren();
   message("つないでいます…", false, "vcMsg");
   try {
     const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
     const ctx = new AudioContext();
-    vc = { vendor, label: $("vcVendor").selectedOptions[0].textContent.replace(/（.*$/, ""), lines: [], waits: [],
+    vc = { vendor, label: $("vcVendor").selectedOptions[0].textContent.replace(/（.*$/, "") + ($("vcVoiceRow").hidden ? "" : "・" + $("vcVoice").value), lines: [], waits: [],
       usd: 0, started: Date.now(), lastLoud: 0, lastAi: 0, userSpoke: false, cleanup: [], mic, ctx, timer: 0 };
     vc.micLevel = vcLevel(mic, ctx);
     $("vcStop").disabled = false;
     if (vendor === "claude") await vcClaude();
     else {
-      const s = await call("/voice", { vendor, mode: $("aiMode").value, script: aiScript() });
+      const s = await call("/voice", { vendor, voice: $("vcVoice").value, mode: $("aiMode").value, script: aiScript() });
       if (!vc) return;
       if (vendor === "gemini") await vcGemini(s); else await vcOpenAI(s);
     }
@@ -1116,3 +1129,27 @@ $("vcStart").addEventListener("click", async () => {
   }
 });
 $("vcStop").addEventListener("click", () => vcStop("切りました。"));
+
+// 声の選択肢（サーバーの VOICES と同じ。説明は公式の一覧の言葉を日本語にしたもの）
+const VC_VOICES = {
+  openai: [["marin", "marin（おすすめ）"], ["cedar", "cedar（おすすめ）"], ["alloy", "alloy"], ["ash", "ash"], ["ballad", "ballad"],
+    ["coral", "coral"], ["echo", "echo"], ["sage", "sage"], ["shimmer", "shimmer"], ["verse", "verse"]],
+  gemini: [["Kore", "Kore（しっかり）"], ["Aoede", "Aoede（軽やか）"], ["Leda", "Leda（若々しい）"], ["Zephyr", "Zephyr（明るい）"],
+    ["Puck", "Puck（元気）"], ["Charon", "Charon（落ち着いて説明）"], ["Fenrir", "Fenrir（にぎやか）"], ["Orus", "Orus（しっかり）"],
+    ["Callirrhoe", "Callirrhoe（気さく）"], ["Autonoe", "Autonoe（明るい）"], ["Enceladus", "Enceladus（息まじり）"],
+    ["Iapetus", "Iapetus（はっきり）"], ["Umbriel", "Umbriel（気さく）"], ["Algieba", "Algieba（なめらか）"],
+    ["Despina", "Despina（なめらか）"], ["Erinome", "Erinome（はっきり）"], ["Algenib", "Algenib（ざらっと）"],
+    ["Rasalgethi", "Rasalgethi（落ち着いて説明）"], ["Laomedeia", "Laomedeia（元気）"], ["Achernar", "Achernar（やわらか）"],
+    ["Alnilam", "Alnilam（しっかり）"], ["Schedar", "Schedar（平らか）"], ["Gacrux", "Gacrux（大人っぽい）"],
+    ["Pulcherrima", "Pulcherrima（前向き）"], ["Achird", "Achird（親しみやすい）"], ["Zubenelgenubi", "Zubenelgenubi（くだけた）"],
+    ["Vindemiatrix", "Vindemiatrix（やさしい）"], ["Sadachbia", "Sadachbia（いきいき）"], ["Sadaltager", "Sadaltager（物知り）"],
+    ["Sulafat", "Sulafat（あたたかい）"]],
+};
+function vcVoiceOptions() {
+  const v = $("vcVendor").value;
+  const list = v === "gemini" ? VC_VOICES.gemini : v === "claude" ? [] : VC_VOICES.openai;
+  $("vcVoice").replaceChildren(...list.map(([id, label]) => Object.assign(document.createElement("option"), { value: id, textContent: label })));
+  $("vcVoiceRow").hidden = !list.length;
+}
+$("vcVendor").addEventListener("change", vcVoiceOptions);
+vcVoiceOptions();
