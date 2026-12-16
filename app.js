@@ -975,7 +975,7 @@ function vcGemini(s) {
   const inCtx = new AudioContext({ sampleRate: 16000 });
   vc.cleanup.push(() => inCtx.close());
   const src = inCtx.createMediaStreamSource(vc.mic);
-  const proc = inCtx.createScriptProcessor(2048, 1, 1);
+  const proc = inCtx.createScriptProcessor(1024, 1, 1);
   let ready = false;
   proc.onaudioprocess = (e) => {
     if (!ready || ws.readyState !== WebSocket.OPEN) return;
@@ -1020,7 +1020,8 @@ function vcGemini(s) {
         const node = out.createBufferSource();
         node.buffer = buf;
         node.connect(out.destination);
-        next = Math.max(next, out.currentTime + 0.05);
+        // 音が途切れたあと（話し始め）は 0.25 秒ためてから鳴らし、届くのが少し遅れても途切れないように
+        if (next < out.currentTime + 0.02) next = out.currentTime + 0.25;
         node.start(next);
         next += buf.duration;
         playing.push(node);
