@@ -897,6 +897,7 @@ function vcStop(note = "") {
     const avg = c.waits.length ? c.waits.reduce((a, b) => a + b, 0) / c.waits.length / 1000 : null;
     $("vcStats").textContent = c.label + "　返事まで平均 " + (avg === null ? "－" : avg.toFixed(1) + "秒") +
       "（" + c.waits.length + "回）　AI の料金の目安：約" + (c.usd * VC_YEN).toFixed(1) + "円";
+    vcLogAdd(c);
   }
   $("vcStart").disabled = false; $("vcStop").disabled = true; $("vcVendor").disabled = false; $("vcVoice").disabled = false;
   message(note, false, "vcMsg");
@@ -1153,3 +1154,56 @@ function vcVoiceOptions() {
 }
 $("vcVendor").addEventListener("change", vcVoiceOptions);
 vcVoiceOptions();
+
+// これまでの試しの一覧（この端末の localStorage だけ。会話の中身は残さない。2026-12-16）
+const VC_LOG_NAME = "sales-dialer-voice-log";
+function vcLogRead() {
+  try { const a = JSON.parse(localStorage.getItem(VC_LOG_NAME) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+function vcLogAdd(c) {
+  const sec = Math.round((Date.now() - c.started) / 1000);
+  if (sec < 5) return;
+  const w = c.waits.map((x) => x / 1000);
+  const log = vcLogRead();
+  log.unshift({ at: c.started, label: c.label, sec, n: w.length,
+    avg: w.length ? w.reduce((a, b) => a + b, 0) / w.length : null,
+    min: w.length ? Math.min(...w) : null, max: w.length ? Math.max(...w) : null, yen: c.usd * VC_YEN });
+  try { localStorage.setItem(VC_LOG_NAME, JSON.stringify(log.slice(0, 100))); } catch { /* 保存できない端末 */ }
+  vcLogShow();
+}
+function vcLogShow() {
+  const log = vcLogRead();
+  const s1 = (x) => x === null || x === undefined ? "－" : x.toFixed(1) + "秒";
+  $("vcLogRows").replaceChildren(...log.map((r) => {
+    const tr = document.createElement("tr");
+    const d = new Date(r.at);
+    const cells = [
+      (d.getMonth() + 1) + "/" + d.getDate() + " " + d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0"),
+      r.label, Math.floor(r.sec / 60) + "分" + (r.sec % 60) + "秒", r.n + "回", s1(r.avg), s1(r.min), s1(r.max),
+      "約" + r.yen.toFixed(1) + "円",
+    ];
+    cells.forEach((t, i) => {
+      const td = document.createElement("td");
+      td.textContent = t;
+      if (i >= 2) td.className = "n";
+      tr.append(td);
+    });
+    return tr;
+  }));
+  // AI・声ごとのまとめ
+  const by = new Map();
+  for (const r of log) {
+    const g = by.get(r.label) || { n: 0, waitSum: 0, waits: 0, sec: 0, yen: 0 };
+    g.n++; g.sec += r.sec; g.yen += r.yen;
+    if (r.avg !== null) { g.waitSum += r.avg * r.n; g.waits += r.n; }
+    by.set(r.label, g);
+  }
+  $("vcLogSum").textContent = [...by].map(([k, g]) => k + "：" + g.n + "回・返事まで平均 " +
+    (g.waits ? (g.waitSum / g.waits).toFixed(1) + "秒" : "－") + "・1分あたり約" + (g.sec ? (g.yen / g.sec * 60).toFixed(1) : "0") + "円").join("　／　");
+}
+$("vcLogClear").addEventListener("click", () => {
+  if (!confirm("これまでの試しの一覧を消しますか？")) return;
+  try { localStorage.removeItem(VC_LOG_NAME); } catch { /* */ }
+  vcLogShow();
+});
+vcLogShow();
